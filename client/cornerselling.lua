@@ -1,415 +1,226 @@
-local cornerselling = false
-local hasTarget = false
-local lastPed = {}
-local stealingPed = nil
-local stealData = {}
-local availableDrugs = {}
-local currentOfferDrug = nil
-local CurrentCops = 0
-local textDrawn = false
-local zoneMade = false
+-- Corner selling. This side finds NPCs nearby and plays the scene; the server decides whether they buy,
+-- what, for how much, whether they rob you, and pays.
 
--- Functions
-local function LoadAnimDict(dict)
-    RequestAnimDict(dict)
-    while not HasAnimDictLoaded(dict) do
-        Wait(0)
-    end
-end
+local selling = false
+local asked = {}      -- [ped] = true: NPCs this client already pointed out (the server keeps the real list)
+local offer = nil     -- { ped, netId, amount, label, price }
+local robber = nil    -- { ped, netId }
+local available = {}
 
-local function TooFarAway()
-    QBCore.Functions.Notify(Lang:t('error.too_far_away'), 'error')
-    LocalPlayer.state:set('inv_busy', false, true)
-    cornerselling = false
-    hasTarget = false
-    availableDrugs = {}
-end
+local function notify(key, kind, subs) Core.Functions.Notify(Lang:t(key, subs), kind) end
 
-local function PoliceCall()
-    local random = math.random(1, 100)
-    if random <= Config.PoliceCallChance then
-        TriggerServerEvent('police:server:policeAlert', 'Drug sale in progress')
-    end
-end
-
-local function RobberyPed()
-    if Config.UseTarget then
-        exports['qb-target']:AddEntityZone('stealingPed', stealingPed, {
-            name = 'stealingPed',
-            debugPoly = false,
-        }, {
-            options = {
-                {
-                    icon = 'fas fa-magnifying-glass',
-                    label = Lang:t('info.search_ped'),
-                    action = function()
-                        local player = PlayerPedId()
-                        RequestAnimDict('pickup_object')
-                        while not HasAnimDictLoaded('pickup_object') do
-                            Wait(0)
-                        end
-                        TaskPlayAnim(player, 'pickup_object', 'pickup_low', 8.0, -8.0, -1, 1, 0, false, false, false)
-                        Wait(2000)
-                        ClearPedTasks(player)
-                        TriggerServerEvent('qb-drugs:server:giveStealItems', stealData.item, stealData.amount)
-                        TriggerEvent('qb-inventory:client:ItemBox', sharedItems[stealData.item], 'add')
-                        stealingPed = nil
-                        stealData = {}
-                        exports['qb-target']:RemoveZone('stealingPed')
-                    end,
-                    canInteract = function(entity)
-                        if IsEntityDead(entity) then
-                            return true
-                        end
-                    end
-                }
-            },
-            distance = 1.5,
-        })
-        CreateThread(function()
-            while stealingPed do
-                local playerPed = PlayerPedId()
-                local pos = GetEntityCoords(playerPed)
-                local pedpos = GetEntityCoords(stealingPed)
-                local dist = #(pos - pedpos)
-                if dist > 100 then
-                    stealingPed = nil
-                    stealData = {}
-                    exports['qb-target']:RemoveZone('stealingPed')
-                    break
-                end
-                Wait(0)
-            end
-        end)
-    else
-        CreateThread(function()
-            while stealingPed do
-                if IsEntityDead(stealingPed) then
-                    local playerPed = PlayerPedId()
-                    local pos = GetEntityCoords(playerPed)
-                    local pedpos = GetEntityCoords(stealingPed)
-                    if not Config.UseTarget and #(pos - pedpos) < 1.5 then
-                        if not textDrawn then
-                            textDrawn = true
-                            exports['qb-core']:DrawText(Lang:t('info.pick_up_button'))
-                        end
-                        if IsControlJustReleased(0, 38) then
-                            exports['qb-core']:KeyPressed()
-                            textDrawn = false
-                            RequestAnimDict('pickup_object')
-                            while not HasAnimDictLoaded('pickup_object') do
-                                Wait(0)
-                            end
-                            TaskPlayAnim(playerPed, 'pickup_object', 'pickup_low', 8.0, -8.0, -1, 1, 0, false, false, false)
-                            Wait(2000)
-                            ClearPedTasks(playerPed)
-                            TriggerServerEvent('qb-drugs:server:giveStealItems', stealData.item, stealData.amount)
-                            TriggerEvent('qb-inventory:client:ItemBox', sharedItems[stealData.item], 'add')
-                            stealingPed = nil
-                            stealData = {}
-                        end
-                    end
-                else
-                    local playerPed = PlayerPedId()
-                    local pos = GetEntityCoords(playerPed)
-                    local pedpos = GetEntityCoords(stealingPed)
-                    if #(pos - pedpos) > 100 then
-                        stealingPed = nil
-                        stealData = {}
-                        break
-                    end
-                end
-                Wait(0)
-            end
-        end)
-    end
-end
-
-local function SellToPed(ped)
-    hasTarget = true
-
-    for i = 1, #lastPed, 1 do
-        if lastPed[i] == ped then
-            hasTarget = false
-            return
-        end
-    end
-
-    local successChance = math.random(1, 100)
-    local scamChance = math.random(1, 100)
-    local getRobbed = math.random(1, 100)
-    if successChance <= Config.SuccessChance then
-        hasTarget = false
-        return
-    end
-
-    local drugType = math.random(1, #availableDrugs)
-    local bagAmount = math.random(1, availableDrugs[drugType].amount)
-    if bagAmount > 15 then bagAmount = math.random(9, 15) end
-
-    currentOfferDrug = availableDrugs[drugType]
-
-    local ddata = Config.DrugsPrice[currentOfferDrug.item]
-    local randomPrice = math.random(ddata.min, ddata.max) * bagAmount
-    if scamChance <= Config.ScamChance then randomPrice = math.random(3, 10) * bagAmount end
-
+local function release(ped)
+    if not ped or not DoesEntityExist(ped) then return end
+    SetPedKeepTask(ped, false)
     SetEntityAsNoLongerNeeded(ped)
     ClearPedTasks(ped)
+end
 
-    local coords = GetEntityCoords(PlayerPedId(), true)
-    local pedCoords = GetEntityCoords(ped)
-    local pedDist = #(coords - pedCoords)
-    if getRobbed <= Config.RobberyChance then
-        TaskGoStraightToCoord(ped, coords, 15.0, -1, 0.0, 0.0)
-    else
-        TaskGoStraightToCoord(ped, coords, 1.2, -1, 0.0, 0.0)
-    end
+local function netIdOf(ped)
+    if not NetworkGetEntityIsNetworked(ped) then NetworkRegisterEntityAsNetworked(ped) end
+    local timeout = GetGameTimer() + 1000
+    while not NetworkGetEntityIsNetworked(ped) and GetGameTimer() < timeout do Wait(0) end
+    if not NetworkGetEntityIsNetworked(ped) then return nil end
+    return PedToNet(ped)
+end
 
-    while pedDist > 1.5 do
-        coords = GetEntityCoords(PlayerPedId(), true)
-        pedCoords = GetEntityCoords(ped)
-        if getRobbed <= Config.RobberyChance then
-            TaskGoStraightToCoord(ped, coords, 15.0, -1, 0.0, 0.0)
-        else
-            TaskGoStraightToCoord(ped, coords, 1.2, -1, 0.0, 0.0)
+local function closestBuyer()
+    local me = PlayerPedId()
+    local here = GetEntityCoords(me)
+    local best, bestDist
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        if ped ~= me and not asked[ped] and not IsPedAPlayer(ped) and not IsPedInAnyVehicle(ped, false)
+            and not IsPedDeadOrDying(ped, true) and GetPedType(ped) ~= 28 then
+            local d = #(GetEntityCoords(ped) - here)
+            if d < Config.BuyerDistance and (not bestDist or d < bestDist) then best, bestDist = ped, d end
         end
-        TaskGoStraightToCoord(ped, coords, 1.2, -1, 0.0, 0.0)
-        pedDist = #(coords - pedCoords)
-        Wait(100)
     end
+    return best
+end
 
+local function clearOffer(decline)
+    if not offer then return end
+    if decline then TriggerServerEvent('vanta-drugs:server:Decline') end
+    if Config.UseTarget then exports['vanta-target']:RemoveTargetEntity(offer.ped) end
+    exports['vanta-core']:HideText()
+    release(offer.ped)
+    offer = nil
+end
+
+local function stopSelling(key)
+    if not selling then return end
+    selling = false
+    clearOffer(true)
+    LocalPlayer.state:set('inv_busy', false, true)
+    TriggerServerEvent('vanta-drugs:server:StopSelling')
+    notify(key or 'info.stopped_selling_drugs', key and 'error' or 'primary')
+end
+
+-- ── The deal ───────────────────────────────────────────────────────────────
+
+local function accept()
+    local o = offer
+    if not o then return end
+    if Config.UseTarget then exports['vanta-target']:RemoveTargetEntity(o.ped) end
+    exports['vanta-core']:HideText()
+    if IsPedInAnyVehicle(PlayerPedId(), false) then notify('error.in_vehicle', 'error') return clearOffer(true) end
+    local duration = Core.Functions.TriggerCallback('vanta-drugs:server:Accept')
+    if not duration then return clearOffer(true) end
+    Util.Progress({ name = 'cornerSelling', label = Lang:t('info.selling_to_ped'), duration = duration, canCancel = false, disableMovement = true }, function()
+        TriggerServerEvent('vanta-drugs:server:FinishSale')
+        if Util.LoadAnimDict('gestures@f@standing@casual') then
+            TaskPlayAnim(PlayerPedId(), 'gestures@f@standing@casual', 'gesture_point', 3.0, 3.0, -1, 49, 0, false, false, false)
+            Wait(650)
+            ClearPedTasks(PlayerPedId())
+        end
+        clearOffer(false)
+    end, function() clearOffer(true) end)
+end
+
+local function decline()
+    notify('error.offer_declined', 'error')
+    clearOffer(true)
+end
+
+local function walkTo(ped, speed)
+    local timeout = GetGameTimer() + 20000
+    while DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) and GetGameTimer() < timeout do
+        local here = GetEntityCoords(PlayerPedId())
+        if #(GetEntityCoords(ped) - here) <= 1.5 then return true end
+        TaskGoStraightToCoord(ped, here.x, here.y, here.z, speed, -1, 0.0, 0.0)
+        Wait(250)
+    end
+    return false
+end
+
+local function showOffer(ped, r)
+    offer = { ped = ped, netId = r.netId, amount = r.amount, label = r.label, price = r.price }
+    SetEntityAsMissionEntity(ped, true, true)
+    ClearPedTasks(ped)
+    if not walkTo(ped, 1.2) then return clearOffer(true) end
     TaskLookAtEntity(ped, PlayerPedId(), 5500.0, 2048, 3)
     TaskTurnPedToFaceEntity(ped, PlayerPedId(), 5500)
     TaskStartScenarioInPlace(ped, 'WORLD_HUMAN_STAND_IMPATIENT_UPRIGHT', 0, false)
-
-    if hasTarget then
-        while pedDist < 1.5 and not IsPedDeadOrDying(ped) do
-            local coords2 = GetEntityCoords(PlayerPedId(), true)
-            local pedCoords2 = GetEntityCoords(ped)
-            local pedDist2 = #(coords2 - pedCoords2)
-            if getRobbed <= Config.RobberyChance then
-                TriggerServerEvent('qb-drugs:server:robCornerDrugs', drugType, bagAmount)
-                QBCore.Functions.Notify(Lang:t('info.has_been_robbed', { bags = bagAmount, drugType = availableDrugs[drugType].label }))
-                stealingPed = ped
-                stealData = {
-                    item = availableDrugs[drugType].item,
-                    drugType = drugType,
-                    amount = bagAmount,
-                }
-                hasTarget = false
-                local moveto = GetEntityCoords(PlayerPedId())
-                local movetoCoords = { x = moveto.x + math.random(100, 500), y = moveto.y + math.random(100, 500), z = moveto.z, }
-                ClearPedTasksImmediately(ped)
-                TaskGoStraightToCoord(ped, movetoCoords.x, movetoCoords.y, movetoCoords.z, 15.0, -1, 0.0, 0.0)
-                lastPed[#lastPed + 1] = ped
-                RobberyPed()
-                break
-            else
-                if pedDist2 < 1.5 and cornerselling then
-                    if Config.UseTarget and not zoneMade then
-                        zoneMade = true
-                        exports['qb-target']:AddEntityZone('sellingPed', ped, {
-                            name = 'sellingPed',
-                            debugPoly = false,
-                        }, {
-                            options = {
-                                {
-                                    icon = 'fas fa-hand-holding-dollar',
-                                    label = Lang:t('info.target_drug_offer', { bags = bagAmount, drugLabel = currentOfferDrug.label, randomPrice = randomPrice }),
-                                    action = function(entity)
-                                        if IsPedInAnyVehicle(PlayerPedId(), false) then
-                                            QBCore.Functions.Notify(Lang:t('error.in_vehicle'), 'error')
-                                            hasTarget = false
-                                            SetPedKeepTask(entity, false)
-                                            SetEntityAsNoLongerNeeded(entity)
-                                            ClearPedTasksImmediately(entity)
-                                            lastPed[#lastPed + 1] = entity
-                                            exports['qb-target']:RemoveZone('sellingPed')
-                                            return
-                                        else
-                                            exports['qb-target']:RemoveZone('sellingPed')
-                                            QBCore.Functions.Progressbar('cornerSelling', Lang:t('info.selling_to_ped'), '5000', false, false, {
-                                                disableMovement = true,
-                                                disableCarMovement = true,
-                                                disableMouse = false,
-                                                disableCombat = false,
-                                            }, {}, {}, {}, function()
-                                                TriggerServerEvent('qb-drugs:server:sellCornerDrugs', drugType, bagAmount, randomPrice)
-                                                hasTarget = false
-                                                LoadAnimDict('gestures@f@standing@casual')
-                                                TaskPlayAnim(PlayerPedId(), 'gestures@f@standing@casual', 'gesture_point', 3.0, 3.0, -1, 49, 0, 0, 0, 0)
-                                                Wait(650)
-                                                ClearPedTasks(PlayerPedId())
-                                                SetPedKeepTask(entity, false)
-                                                SetEntityAsNoLongerNeeded(entity)
-                                                ClearPedTasksImmediately(entity)
-                                                lastPed[#lastPed + 1] = entity
-                                                --exports['qb-target']:RemoveZone('sellingPed')
-                                                PoliceCall()
-                                            end)
-                                        end
-                                    end,
-                                },
-                                {
-                                    icon = 'fas fa-x',
-                                    label = 'Decline offer',
-                                    action = function(entity)
-                                        QBCore.Functions.Notify(Lang:t('error.offer_declined'), 'error')
-                                        hasTarget = false
-                                        SetPedKeepTask(entity, false)
-                                        SetEntityAsNoLongerNeeded(entity)
-                                        ClearPedTasksImmediately(entity)
-                                        lastPed[#lastPed + 1] = entity
-                                        exports['qb-target']:RemoveZone('sellingPed')
-                                    end,
-                                },
-                            },
-                            distance = 1.5,
-                        })
-                    elseif not Config.UseTarget then
-                        if not textDrawn then
-                            textDrawn = true
-                            exports['qb-core']:DrawText(Lang:t('info.drug_offer', { bags = bagAmount, drugLabel = currentOfferDrug.label, randomPrice = randomPrice }))
-                        end
-                        if IsControlJustPressed(0, 38) then
-                            if IsPedInAnyVehicle(PlayerPedId(), false) then
-                                QBCore.Functions.Notify(Lang:t('error.in_vehicle'), 'error')
-                                exports['qb-core']:KeyPressed()
-                                textDrawn = false
-                                hasTarget = false
-                                SetPedKeepTask(ped, false)
-                                SetEntityAsNoLongerNeeded(ped)
-                                ClearPedTasksImmediately(ped)
-                                lastPed[#lastPed + 1] = ped
-                                break
-                            else
-                                exports['qb-core']:KeyPressed()
-                                textDrawn = false
-                                QBCore.Functions.Progressbar('cornerSelling', Lang:t('info.selling_to_ped'), '5000', false, false, {
-                                    disableMovement = true,
-                                    disableCarMovement = true,
-                                    disableMouse = false,
-                                    disableCombat = false,
-                                }, {}, {}, {}, function()
-                                    TriggerServerEvent('qb-drugs:server:sellCornerDrugs', drugType, bagAmount, randomPrice)
-                                    hasTarget = false
-                                    LoadAnimDict('gestures@f@standing@casual')
-                                    TaskPlayAnim(PlayerPedId(), 'gestures@f@standing@casual', 'gesture_point', 3.0, 3.0, -1, 49, 0, 0, 0, 0)
-                                    Wait(650)
-                                    ClearPedTasks(PlayerPedId())
-                                    SetPedKeepTask(ped, false)
-                                    SetEntityAsNoLongerNeeded(ped)
-                                    ClearPedTasksImmediately(ped)
-                                    lastPed[#lastPed + 1] = ped
-                                    PoliceCall()
-                                end)
-                            end
-                        end
-                        if IsControlJustPressed(0, 47) then
-                            exports['qb-core']:KeyPressed()
-                            textDrawn = false
-                            QBCore.Functions.Notify(Lang:t('error.offer_declined'), 'error')
-                            hasTarget = false
-                            SetPedKeepTask(ped, false)
-                            SetEntityAsNoLongerNeeded(ped)
-                            ClearPedTasksImmediately(ped)
-                            lastPed[#lastPed + 1] = ped
-                            break
-                        end
-                    end
-                else
-                    if Config.UseTarget then
-                        zoneMade = false
-                        exports['qb-target']:RemoveZone('sellingPed')
-                    else
-                        if textDrawn then
-                            exports['qb-core']:HideText()
-                            textDrawn = false
-                        end
-                    end
-                    hasTarget = false
-                    SetPedKeepTask(ped, false)
-                    SetEntityAsNoLongerNeeded(ped)
-                    ClearPedTasksImmediately(ped)
-                    lastPed[#lastPed + 1] = ped
-                    break
-                end
+    local subs = { bags = r.amount, drugLabel = r.label, randomPrice = r.price }
+    if Config.UseTarget then
+        exports['vanta-target']:AddTargetEntity(ped, {
+            options = {
+                { icon = 'fas fa-hand-holding-dollar', label = Lang:t('info.target_drug_offer', subs), action = accept },
+                { icon = 'fas fa-x', label = Lang:t('info.target_decline'), action = decline },
+            },
+            distance = 1.5,
+        })
+    else
+        exports['vanta-core']:DrawText(Lang:t('info.drug_offer', subs), 'left')
+    end
+    CreateThread(function()
+        while offer and offer.ped == ped do
+            local far = #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) > Config.SellDistance
+            if far or IsPedDeadOrDying(ped, true) then clearOffer(true) break end
+            if not Config.UseTarget then
+                if IsControlJustPressed(0, 38) then accept() break end   -- E
+                if IsControlJustPressed(0, 47) then decline() break end  -- G
             end
             Wait(0)
         end
-        Wait(math.random(4000, 7000))
-    end
+    end)
 end
 
-local function ToggleSelling()
-    if not cornerselling then
-        cornerselling = true
-        LocalPlayer.state:set('inv_busy', true, true)
-        QBCore.Functions.Notify(Lang:t('info.started_selling_drugs'))
-        local startLocation = GetEntityCoords(PlayerPedId())
-        CreateThread(function()
-            while cornerselling do
-                local player = PlayerPedId()
-                local coords = GetEntityCoords(player)
-                if not hasTarget then
-                    local PlayerPeds = {}
-                    if next(PlayerPeds) == nil then
-                        for _, activePlayer in ipairs(GetActivePlayers()) do
-                            local ped = GetPlayerPed(activePlayer)
-                            PlayerPeds[#PlayerPeds + 1] = ped
-                        end
-                    end
-                    local closestPed, closestDistance = QBCore.Functions.GetClosestPed(coords, PlayerPeds)
-                    if closestDistance < 15.0 and closestPed ~= 0 and not IsPedInAnyVehicle(closestPed) and GetPedType(closestPed) ~= 28 then
-                        SellToPed(closestPed)
-                    end
-                end
-                local startDist = #(startLocation - coords)
-                if startDist > 10 then
-                    TooFarAway()
-                end
-                Wait(0)
-            end
-        end)
-    else
-        stealingPed = nil
-        stealData = {}
-        cornerselling = false
-        LocalPlayer.state:set('inv_busy', false, true)
-        QBCore.Functions.Notify(Lang:t('info.stopped_selling_drugs'))
-    end
+-- ── Robbery: the buyer runs off with the bags; they can be taken back off his body ──
+
+local function search()
+    local r = robber
+    if not r then return end
+    robber = nil
+    if Config.UseTarget then exports['vanta-target']:RemoveTargetEntity(r.ped) end
+    exports['vanta-core']:HideText()
+    local me = PlayerPedId()
+    if Util.LoadAnimDict('pickup_object') then TaskPlayAnim(me, 'pickup_object', 'pickup_low', 8.0, -8.0, -1, 1, 0, false, false, false) end
+    Wait(2000)
+    ClearPedTasks(me)
+    TriggerServerEvent('vanta-drugs:server:Recover', r.netId)
 end
 
--- Events
-RegisterNetEvent('qb-drugs:client:cornerselling', function()
-    QBCore.Functions.TriggerCallback('qb-drugs:server:cornerselling:getAvailableDrugs', function(result)
-        if CurrentCops >= Config.MinimumDrugSalePolice then
-            if IsPedInAnyVehicle(PlayerPedId(), false) then
-                QBCore.Functions.Notify(Lang:t('error.in_vehicle'), 'error')
-            else
-                if result then
-                    availableDrugs = result
-                    ToggleSelling()
-                else
-                    QBCore.Functions.Notify(Lang:t('error.has_no_drugs'), 'error')
-                    LocalPlayer.state:set('inv_busy', false, true)
-                end
+local function robbery(ped, r)
+    robber = { ped = ped, netId = r.netId }
+    SetEntityAsMissionEntity(ped, true, true)
+    ClearPedTasks(ped)
+    walkTo(ped, 15.0)
+    TaskSmartFleePed(ped, PlayerPedId(), 500.0, -1, false, false)
+    if Config.UseTarget then
+        exports['vanta-target']:AddTargetEntity(ped, {
+            options = { { icon = 'fas fa-magnifying-glass', label = Lang:t('info.search_ped'), action = search, canInteract = function(e) return IsEntityDead(e) end } },
+            distance = 1.5,
+        })
+    end
+    CreateThread(function()
+        local shown = false
+        while robber and robber.ped == ped do
+            if not DoesEntityExist(ped) or #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) > 100.0 then
+                if Config.UseTarget then exports['vanta-target']:RemoveTargetEntity(ped) end
+                release(ped)
+                robber = nil
+                break
             end
-        else
-            QBCore.Functions.Notify(Lang:t('error.not_enough_police', { polices = Config.MinimumDrugSalePolice }), 'error')
+            if not Config.UseTarget then
+                local close = IsEntityDead(ped) and #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) < 1.5
+                if close ~= shown then
+                    shown = close
+                    if close then exports['vanta-core']:DrawText(Lang:t('info.pick_up_button'), 'left') else exports['vanta-core']:HideText() end
+                end
+                if close and IsControlJustReleased(0, 38) then search() break end
+            end
+            Wait(shown and 0 or 250)
         end
     end)
+end
+
+-- ── Selling ────────────────────────────────────────────────────────────────
+
+local function startSelling()
+    if IsPedInAnyVehicle(PlayerPedId(), false) then return notify('error.in_vehicle', 'error') end
+    local drugs = Core.Functions.TriggerCallback('vanta-drugs:server:StartSelling')
+    if not drugs then return end
+    available = drugs
+    selling = true
+    LocalPlayer.state:set('inv_busy', true, true)
+    notify('info.started_selling_drugs')
+    CreateThread(function()
+        while selling do
+            if not offer then
+                local ped = closestBuyer()
+                if ped then
+                    asked[ped] = true
+                    local netId = netIdOf(ped)
+                    local r = netId and Core.Functions.TriggerCallback('vanta-drugs:server:Approach', netId)
+                    if r and r.robbed then
+                        CreateThread(function() robbery(ped, r) end)
+                    elseif r and selling then
+                        CreateThread(function() showOffer(ped, r) end)
+                    end
+                    Wait(Config.ApproachCooldown)
+                end
+            end
+            Wait(1000)
+        end
+    end)
+end
+
+local function toggle()
+    if selling then stopSelling() else startSelling() end
+end
+
+RegisterCommand('cornersell', toggle, false)
+RegisterNetEvent('vanta-drugs:client:cornerselling', toggle)
+RegisterNetEvent('qb-drugs:client:cornerselling', toggle) -- the name radial menus use
+
+RegisterNetEvent('vanta-drugs:client:StopSelling', function(key) stopSelling(key) end)
+
+RegisterNetEvent('vanta-drugs:client:refreshAvailableDrugs', function(items)
+    available = items or {}
+    if #available == 0 and selling then stopSelling('error.no_drugs_left') end
 end)
 
-RegisterNetEvent('police:SetCopCount', function(amount)
-    CurrentCops = amount
-end)
-
-RegisterNetEvent('qb-drugs:client:refreshAvailableDrugs', function(items)
-    availableDrugs = items
-    if availableDrugs == nil or #availableDrugs <= 0 then
-        QBCore.Functions.Notify(Lang:t('error.no_drugs_left'), 'error')
-        cornerselling = false
-        LocalPlayer.state:set('inv_busy', false, true)
-    end
+RegisterNetEvent('Vanta:Client:OnPlayerUnload', function()
+    if selling then stopSelling() end
 end)
